@@ -1,18 +1,131 @@
-import cv2 as cv
+import cv2
 import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision as mp_vision
+from mediapipe.tasks.python.components.containers import landmark as lm_module
+import urllib.request
+import os
 
-cap=cv.VideoCapture(0)
-mpHands=mp.solutions.hands
-hands=mpHands.Hands()
-mpDraw=mp.solutions.drawing_utils
-while True:
-    success, img=cap.read()
-    imgRGB=cv.cvtColor(img,cv.COLOR_BGR2RGB)
-    HANDS=hands.process(imgRGB)
-    if HANDS.multi_hand_landmarks:
-        for handlms in HANDS.multi_hand_landmarks:
-            mpDraw.draw_landmarks(img,handlms,mpHands.HAND_CONNECTIONS)
-    cv.imshow("image",img)
-    cv.waitKey(1)        
+# ── Download the hand landmarker model if not present ────────────
+MODEL_URL  = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+MODEL_PATH = "hand_landmarker.task"
 
+if not os.path.exists(MODEL_PATH):
+    print("[INFO] Downloading Hand Landmarker model (~8 MB)…")
+    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+    print("[INFO] Model downloaded.")
 
+# ── MediaPipe Hand Landmarker setup ──────────────────────────────
+base_options = mp_python.BaseOptions(model_asset_path=MODEL_PATH)
+options = mp_vision.HandLandmarkerOptions(
+    base_options=base_options,
+    num_hands=2,
+    min_hand_detection_confidence=0.7,
+    min_hand_presence_confidence=0.7,
+    min_tracking_confidence=0.6,
+)
+detector = mp_vision.HandLandmarker.create_from_options(options)
+
+# ── MediaPipe hand connections ───────────────────────────────────
+CONNECTIONS = [
+    (0,1),(1,2),(2,3),(3,4),        # thumb
+    (0,5),(5,6),(6,7),(7,8),        # index
+    (0,9),(9,10),(10,11),(11,12),   # middle
+    (0,13),(13,14),(14,15),(15,16), # ring
+    (0,17),(17,18),(18,19),(19,20), # pinky
+    (5,9),(9,13),(13,17),           # palm
+]
+FINGERTIP_IDS  = {4, 8, 12, 16, 20}
+FINGER_NAMES   = {4:"Thumb", 8:"Index", 12:"Middle", 16:"Ring", 20:"Pinky"}
+
+# ── Open webcam ──────────────────────────────────────────────────
+cap = cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+WINDOW = "Hand Tracker  |  Press Q to quit"
+cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+cv2.resizeWindow(WINDOW, 1280, 720)
+
+print("[INFO] Camera started. Press Q to quit.")
+
+def draw_hand(frame, landmarks_list):
+    h, w = frame.shape[:2]
+    for landmarks in landmarks_list:
+        pts = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
+
+        # Draw connections
+        for a, b in CONNECTIONS:
+            cv2.line(frame, pts[a], pts[b], (108, 99, 255), 2, cv2.LINE_AA)
+
+        # Draw joints
+        for i, (x, y) in enumerate(pts):
+            is_tip = i in FINGERTIP_IDS
+            color  = (0, 212, 255) if not is_tip else (84, 101, 255)
+            radius = 7 if is_tip else 4
+            cv2.circle(frame, (x, y), radius + 2, (0, 0, 0), -1)
+            cv2.circle(frame, (x, y), radius,     color,     -1)
+
+            if is_tip:
+                cv2.putText(frame, FINGER_NAMES[i],
+                            (x + 12, y - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, (255, 255, 255), 1, cv2.LINE_AA)
+
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        print("[ERROR] Failed to grab frame.")
+        break
+
+    frame = cv2.flip(frame, 1)          # mirror
+    h, w  = frame.shape[:2]
+
+    # Convert to MediaPipe image
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image  = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+
+    result = detector.detect(mp_image)
+
+    # ── Draw landmarks ───────────────────────────────────────────
+    if result.hand_landmarks:
+        draw_hand(frame, result.hand_landmarks)
+        count       = len(result.hand_landmarks)
+        status_text = f"Hand{'s' if count > 1 else ''} Detected: {count}"
+        dot_color   = (0, 220, 100)
+
+        # Index fingertip coordinates
+        idx       = result.hand_landmarks[0][8]
+        coord_txt = f"Index: ({int(idx.x * w)}, {int(idx.y * h)}) px"
+        cv2.putText(frame, coord_txt,
+                    (14, h - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (0, 212, 255), 1, cv2.LINE_AA)
+    else:
+        status_text = "No Hand Detected – Raise your hand"
+        dot_color   = (50, 100, 255)
+
+    # ── HUD top bar ──────────────────────────────────────────────
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 44), (15, 17, 22), -1)
+    cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+
+    cv2.putText(frame, "AirDraw  |  Hand Tracker",
+                (14, 28), cv2.FONT_HERSHEY_SIMPLEX,
+                0.7, (180, 180, 255), 1, cv2.LINE_AA)
+
+    cv2.circle(frame, (w - 230, 22), 7, dot_color, -1)
+    cv2.putText(frame, status_text,
+                (w - 218, 28), cv2.FONT_HERSHEY_SIMPLEX,
+                0.55, (220, 220, 220), 1, cv2.LINE_AA)
+
+    cv2.imshow(WINDOW, frame)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+# ── Cleanup ──────────────────────────────────────────────────────
+cap.release()
+cv2.destroyAllWindows()
+detector.close()
+print("[INFO] Closed.")
